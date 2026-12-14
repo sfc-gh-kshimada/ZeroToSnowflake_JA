@@ -203,6 +203,10 @@ GRANT ALL ON FUTURE VIEWS IN SCHEMA tb_101.harmonized TO ROLE tb_admin;
 GRANT ALL ON FUTURE VIEWS IN SCHEMA tb_101.harmonized TO ROLE tb_data_engineer;
 GRANT ALL ON FUTURE VIEWS IN SCHEMA tb_101.harmonized TO ROLE tb_dev;
 
+GRANT ALL ON FUTURE TABLES IN SCHEMA tb_101.analytics TO ROLE tb_admin;
+GRANT ALL ON FUTURE TABLES IN SCHEMA tb_101.analytics TO ROLE tb_data_engineer;
+GRANT ALL ON FUTURE TABLES IN SCHEMA tb_101.analytics TO ROLE tb_dev;
+
 GRANT ALL ON FUTURE VIEWS IN SCHEMA tb_101.analytics TO ROLE tb_admin;
 GRANT ALL ON FUTURE VIEWS IN SCHEMA tb_101.analytics TO ROLE tb_data_engineer;
 GRANT ALL ON FUTURE VIEWS IN SCHEMA tb_101.analytics TO ROLE tb_dev;
@@ -491,6 +495,37 @@ cl.last_name, cl.phone_number, cl.e_mail;
   JOIN raw_pos.menu m
       ON m.menu_type_id = t.menu_type_id;
 
+-- tokyo_customer_ltv_v ビュー（東京エリア顧客の累計 LTV・VIP 判定・最終注文日時）
+CREATE OR REPLACE VIEW tb_101.harmonized.tokyo_customer_ltv_v
+COMMENT = '東京エリア顧客ごとの累計注文数・累計売上(LTV)・上位10% VIPフラグ・最終注文日時'
+AS
+WITH cust_stats AS (
+    SELECT
+        oh.customer_id,
+        MAX(oh.order_ts)    AS last_order_ts,
+        COUNT(*)            AS lifetime_orders,
+        SUM(oh.order_total) AS lifetime_ltv_usd
+    FROM tb_101.raw_pos.order_header oh
+    JOIN tb_101.raw_pos.truck t
+      ON oh.truck_id = t.truck_id
+    WHERE oh.customer_id IS NOT NULL
+      AND t.primary_city = 'Tokyo'
+    GROUP BY oh.customer_id
+),
+ltv_thresh AS (
+    SELECT
+        PERCENTILE_CONT(0.90) WITHIN GROUP (ORDER BY lifetime_ltv_usd) AS vip_ltv_p90
+    FROM cust_stats
+)
+SELECT
+    c.customer_id,
+    c.last_order_ts,
+    c.lifetime_orders,
+    c.lifetime_ltv_usd::FLOAT                             AS lifetime_ltv_usd,
+    COALESCE(c.lifetime_ltv_usd >= lt.vip_ltv_p90, FALSE) AS is_vip
+FROM cust_stats c
+CROSS JOIN ltv_thresh lt;
+
 /*--
  • Analytics ビューの作成
 --*/
@@ -700,16 +735,32 @@ CREATE DATABASE IF NOT EXISTS snowflake_intelligence;
 CREATE SCHEMA IF NOT EXISTS snowflake_intelligence.agents;
 
 -- エージェントを格納するスキーマに権限を付与する
+GRANT USAGE ON DATABASE snowflake_intelligence TO ROLE TB_ADMIN;
+GRANT USAGE ON DATABASE snowflake_intelligence TO ROLE TB_DATA_ENGINEER;
 GRANT USAGE ON DATABASE snowflake_intelligence TO ROLE TB_DEV;
+GRANT USAGE ON SCHEMA snowflake_intelligence.agents TO ROLE TB_ADMIN;
+GRANT USAGE ON SCHEMA snowflake_intelligence.agents TO ROLE TB_DATA_ENGINEER;
 GRANT USAGE ON SCHEMA snowflake_intelligence.agents TO ROLE TB_DEV;
 
--- agents スキーマに対して CREATE AGENT 権限を付与する
+-- agents スキーマおよび semantic_layer スキーマに対してエージェント・Semantic View 作成権限を付与する
+GRANT CREATE AGENT ON SCHEMA snowflake_intelligence.agents TO ROLE TB_ADMIN;
+GRANT CREATE AGENT ON SCHEMA snowflake_intelligence.agents TO ROLE TB_DATA_ENGINEER;
 GRANT CREATE AGENT ON SCHEMA snowflake_intelligence.agents TO ROLE TB_DEV;
+GRANT CREATE AGENT ON SCHEMA tb_101.semantic_layer TO ROLE TB_ADMIN;
+GRANT CREATE AGENT ON SCHEMA tb_101.semantic_layer TO ROLE TB_DATA_ENGINEER;
+GRANT CREATE AGENT ON SCHEMA tb_101.semantic_layer TO ROLE TB_DEV;
+GRANT CREATE SEMANTIC VIEW ON SCHEMA tb_101.semantic_layer TO ROLE TB_ADMIN;
+GRANT CREATE SEMANTIC VIEW ON SCHEMA tb_101.semantic_layer TO ROLE TB_DATA_ENGINEER;
+GRANT CREATE SEMANTIC VIEW ON SCHEMA tb_101.semantic_layer TO ROLE TB_DEV;
 
 -- GitHub との API 統合 (前半のデータロードセクションで作成済み) を再利用
 
--- Snowflake Intelligence オブジェクトを作成する
-CREATE OR REPLACE SNOWFLAKE INTELLIGENCE SNOWFLAKE_INTELLIGENCE_OBJECT_DEFAULT;
+-- Snowflake Intelligence (CoWork) オブジェクトを作成し、参照(USAGE)・エージェント登録(MODIFY)権限を付与する
+CREATE SNOWFLAKE INTELLIGENCE IF NOT EXISTS SNOWFLAKE_INTELLIGENCE_OBJECT_DEFAULT;
+GRANT USAGE ON SNOWFLAKE INTELLIGENCE SNOWFLAKE_INTELLIGENCE_OBJECT_DEFAULT TO ROLE PUBLIC;
+GRANT MODIFY ON SNOWFLAKE INTELLIGENCE SNOWFLAKE_INTELLIGENCE_OBJECT_DEFAULT TO ROLE TB_ADMIN;
+GRANT MODIFY ON SNOWFLAKE INTELLIGENCE SNOWFLAKE_INTELLIGENCE_OBJECT_DEFAULT TO ROLE TB_DATA_ENGINEER;
+GRANT MODIFY ON SNOWFLAKE INTELLIGENCE SNOWFLAKE_INTELLIGENCE_OBJECT_DEFAULT TO ROLE TB_DEV;
 
 /*--
  • Cortex AI Playground (Streamlit on SPCS) のセットアップ
@@ -748,6 +799,7 @@ GRANT USAGE ON COMPUTE POOL tb_compute_pool TO ROLE tb_dev;
 GRANT DATABASE ROLE SNOWFLAKE.CORTEX_USER TO ROLE tb_admin;
 GRANT DATABASE ROLE SNOWFLAKE.CORTEX_USER TO ROLE tb_data_engineer;
 -- USE AI FUNCTIONS はアカウントレベルの権限 (PUBLIC に付与されていない環境で必要)
+GRANT USE AI FUNCTIONS ON ACCOUNT TO ROLE tb_dev;
 GRANT USE AI FUNCTIONS ON ACCOUNT TO ROLE tb_data_engineer;
 GRANT USE AI FUNCTIONS ON ACCOUNT TO ROLE tb_admin;
 
