@@ -1,300 +1,475 @@
 /***************************************************************************************************
 Asset:        Zero to Snowflake - Horizon ガバナンス・ハンズオン (Vignette 3)
-Version:      v1.1
+Version:      v1.2
 Copyright(c): 2025 Snowflake Inc. All rights reserved.
 
-このスクリプトでは Snowflake Horizon を使った PII データ保護を体験します:
-  1. RBAC                — tb_data_steward / us_analyst / ja_analyst ロールを作成し最小権限を付与
-  2. 自動分類 & PII タグ — 分類プロファイルで PII カラムを自動検出・タグ付け
-  3. Dynamic Masking      — pii タグに紐付くマスキングポリシーで列値を難読化
-  4. Row Access Policy    — ロールごとに参照可能な国を制限
-  5. クリーンアップ      — 作成したオブジェクトを削除
+シナリオ: 米国チームのアナリストが安全に分析できるガバナンス設計
+  依頼「米国のマーケティング担当に、米国の会員とトラック売上を分析させてほしい」
+  Tasty Bytes は 15 か国でフードトラックを展開しており、最大の市場は米国（5 都市・トラック 75 台・会員約 4.6 万人）。
+  データガバナンス責任者 (tb_data_steward) が、分析ビューの権限を渡したうえで、
+  見えてしまう「担当外の国のデータ」と「個人情報 (PII)」を、データの源泉 (raw) で制御します。
+
+  守るのは源泉、見せるのは分析ビュー:
+    raw_pos.truck / raw_customer.customer_loyalty   ← 分類・タグ・ポリシーはここにかける
+      └ harmonized.*_v                              ← ビューは修正しない
+          └ analytics.*_v                           ← 米国アナリストが参照する
+
+構成（スライドのステップと対応）:
+  STEP 1. アナリストロールの作成と権限付与   … スライド P100–P106
+            1-1 ロール us_analyst を作成
+            1-2 DB・スキーマの USAGE を付与
+            1-3 分析ビューとウェアハウスのみ付与
+            1-4 自分のユーザーにロールを付与
+            ▶ 確認ポイント: 15 か国分の PII が丸見え
+  STEP 2. 機微データの分類と管理             … スライド P107–P112
+            2-1 タグ governance.pii_type を作成
+            2-2 分類プロファイルを作成
+            2-3 タグマップ (SET_TAG_MAP) を設定
+            2-4 自動分類を実行 (SYSTEM$CLASSIFY)
+            ▶ 確認ポイント: 列ごとの判定結果
+  STEP 3. データ保護ポリシーの適用           … スライド P113–P116
+            3-1 マスキングポリシーを作成（列）
+            3-2 タグにポリシーを付与
+            3-3 行アクセスポリシーを作成（行）
+            3-4 源泉の 2 テーブルに付与
+            ▶ 確認ポイント: ロールごとの見え方
+  STEP 4. 確かめる（どこに何のタグ / ポリシーが効いているか）… スライド P117
+  STEP 5. クリーンアップ（後続の章の前に必ず実行）
 
 前提条件:
-  - setup.sql 実行済み
+  - setup.sql 実行済み（tb_data_steward ロールは setup.sql で作成済み）
+  - Enterprise Edition 以上
+  - 本スクリプトは何度でも再実行可能。末尾のクリーンアップも繰り返し実行できます
 
-重要: セカンダリーロールについて
-  - 本スクリプトは最初に USE SECONDARY ROLES NONE を実行し、各ロール単体の挙動を確認します
-
-ポリシー設計方針:
-  - ACCOUNTADMIN は緊急時アクセス用途として全ポリシーをバイパス（マスクなし・全行参照可）
-  - Masking バイパス:    ACCOUNTADMIN, TB_ADMIN, TB_DATA_ENGINEER, TB_DATA_STEWARD
-  - Row Access バイパス: ACCOUNTADMIN, TB_ADMIN, TB_DATA_ENGINEER, TB_DATA_STEWARD
-  - 末尾の Section 5 で作成オブジェクトを削除するため、スクリプトは繰り返し実行可能です
+ポリシー設計方針（後続の章に影響を与えないために）:
+  - 制限するのは「現在のロール (CURRENT_ROLE) が US_ANALYST のとき」だけ。
+    tb_admin / tb_data_engineer / tb_dev / tb_analyst / SYSADMIN / ACCOUNTADMIN などには何もしない。
+  - IS_ROLE_IN_SESSION ではなく CURRENT_ROLE を使う理由:
+    IS_ROLE_IN_SESSION('X') は「X を継承しているロール」や「セカンダリロール」でも TRUE になる。
+      - us_analyst は SYSADMIN 配下に接続する（SYSADMIN / ACCOUNTADMIN は us_analyst を継承する）
+      - Snowsight の既定は USE SECONDARY ROLES ALL
+    そのため「制限する」判定に IS_ROLE_IN_SESSION を使うと、SYSADMIN / ACCOUNTADMIN や、
+    セカンダリロールが有効な後続章のロールまで制限されてしまう。
+  - 末尾のクリーンアップで、作成したタグ・ポリシー・対応表・ロールをすべて削除する。
 ****************************************************************************************************/
 
--- セッションの初期設定
-ALTER SESSION SET query_tag = '{"origin":"sf_sit-is","name":"tb_zts","version":{"major":1, "minor":1},"attributes":{"is_quickstart":1, "source":"sql", "vignette": "governance_with_horizon"}}';
+ALTER SESSION SET query_tag = '{"origin":"sf_sit-is","name":"tb_zts","version":{"major":1, "minor":2},"attributes":{"is_quickstart":1, "source":"sql", "vignette": "governance_with_horizon"}}';
 
--- セカンダリーロールを無効化（各ロール単体の権限で動作確認するため）
+-- 各ロール単体の挙動を確認するため、セカンダリロールを無効化
 USE SECONDARY ROLES NONE;
 
+USE DATABASE tb_101;
+
 
 /*==================================================================================================
- 1. ロールとアクセス制御 (RBAC)
-   最小権限の原則に基づき、ガバナンス専任のカスタムロール tb_data_steward を作成する。
+ STEP 1. アナリストロールの作成と権限付与                                    （スライド P100–P106）
+   アナリストが使うのは整形済みの analytics 層だけ。raw 層への権限は渡さない（最小権限）。
 ==================================================================================================*/
 
--- tb_data_steward ロールの作成
-USE ROLE useradmin;
-CREATE ROLE IF NOT EXISTS tb_data_steward
-    COMMENT = 'カスタムロール: ガバナンスオブジェクトを管理するデータスチュワード';
-
--- tb_data_steward への権限付与
-USE ROLE securityadmin;
-
--- ベストプラクティス: カスタムロールは SYSADMIN に継承させ、SYSADMIN 以上で管理できるようにする
-GRANT ROLE tb_data_steward TO ROLE sysadmin;
-
--- ウェアハウスの使用権限
-GRANT OPERATE, USAGE ON WAREHOUSE tb_dev_wh TO ROLE tb_data_steward;
-
--- データベース・スキーマへのアクセス権限
-GRANT USAGE ON DATABASE tb_101 TO ROLE tb_data_steward;
-GRANT USAGE ON SCHEMA tb_101.raw_customer TO ROLE tb_data_steward;
-GRANT USAGE ON SCHEMA tb_101.governance TO ROLE tb_data_steward;
-
--- raw_customer テーブルの参照権限と governance スキーマの全権限
-GRANT SELECT ON ALL TABLES IN SCHEMA tb_101.raw_customer TO ROLE tb_data_steward;
-GRANT ALL ON SCHEMA tb_101.governance TO ROLE tb_data_steward;
-GRANT ALL ON ALL TABLES IN SCHEMA tb_101.governance TO ROLE tb_data_steward;
-
--- 自動分類・分類プロファイル作成の権限（Section 2 で使用）
-GRANT EXECUTE AUTO CLASSIFICATION ON SCHEMA tb_101.raw_customer TO ROLE tb_data_steward;
-GRANT DATABASE ROLE SNOWFLAKE.CLASSIFICATION_ADMIN TO ROLE tb_data_steward;
-GRANT CREATE SNOWFLAKE.DATA_PRIVACY.CLASSIFICATION_PROFILE ON SCHEMA tb_101.governance TO ROLE tb_data_steward;
-
--- アカウントレベルの権限付与は ACCOUNTADMIN が必要
-USE ROLE accountadmin;
-GRANT APPLY TAG ON ACCOUNT TO ROLE tb_data_steward;             -- タグ適用（Section 2）
-GRANT APPLY MASKING POLICY ON ACCOUNT TO ROLE tb_data_steward;  -- タグへのマスキングポリシー関連付け（Section 3）
-GRANT APPLY ROW ACCESS POLICY ON ACCOUNT TO ROLE tb_data_steward; -- テーブルへの行アクセスポリシー適用（Section 4）
-USE ROLE securityadmin;
-
--- 現在のユーザーに tb_data_steward を付与
-SET my_user = CURRENT_USER();
-GRANT ROLE tb_data_steward TO USER IDENTIFIER($my_user);
-
--- 付与結果の確認
-SHOW GRANTS TO ROLE tb_data_steward;
-
--- アナリストロールの作成: 国別に参照範囲を制限するロール
+-- -------------------------------------------------------------------------------------------------
+-- [1-1] ロール us_analyst を作成
+--       USERADMIN で業務ロールを新規作成し、SYSADMIN の配下に接続する（ロール階層）
+-- -------------------------------------------------------------------------------------------------
 USE ROLE useradmin;
 CREATE ROLE IF NOT EXISTS us_analyst
-    COMMENT = 'Tasty Bytes 米国担当アナリスト';
-CREATE ROLE IF NOT EXISTS ja_analyst
-    COMMENT = 'Tasty Bytes 日本担当アナリスト';
+    COMMENT = 'Tasty Bytes 米国マーケティング担当アナリスト';
 
--- アナリストロールへの権限付与
 USE ROLE securityadmin;
-GRANT ROLE us_analyst TO ROLE sysadmin;
-GRANT ROLE ja_analyst TO ROLE sysadmin;
-GRANT USAGE ON DATABASE tb_101 TO ROLE us_analyst;
-GRANT USAGE ON DATABASE tb_101 TO ROLE ja_analyst;
-GRANT USAGE ON SCHEMA tb_101.raw_customer TO ROLE us_analyst;
-GRANT USAGE ON SCHEMA tb_101.raw_customer TO ROLE ja_analyst;
-GRANT SELECT ON TABLE tb_101.raw_customer.customer_loyalty TO ROLE us_analyst;
-GRANT SELECT ON TABLE tb_101.raw_customer.customer_loyalty TO ROLE ja_analyst;
-GRANT OPERATE, USAGE ON WAREHOUSE tb_analyst_wh TO ROLE us_analyst;
-GRANT OPERATE, USAGE ON WAREHOUSE tb_analyst_wh TO ROLE ja_analyst;
-GRANT ROLE us_analyst TO USER IDENTIFIER($my_user);
-GRANT ROLE ja_analyst TO USER IDENTIFIER($my_user);
+GRANT ROLE us_analyst TO ROLE sysadmin;     -- ベストプラクティス: SYSADMIN 配下に接続
 
--- PII データの確認
-USE ROLE tb_data_steward;
-USE WAREHOUSE tb_dev_wh;
-USE DATABASE tb_101;
-SELECT TOP 100 * FROM raw_customer.customer_loyalty;
+-- -------------------------------------------------------------------------------------------------
+-- [1-2] DB・スキーマの USAGE を付与（tb_101 ／ analytics スキーマ）
+-- -------------------------------------------------------------------------------------------------
+GRANT USAGE ON DATABASE tb_101 TO ROLE us_analyst;
+GRANT USAGE ON SCHEMA tb_101.analytics TO ROLE us_analyst;
+
+-- -------------------------------------------------------------------------------------------------
+-- [1-3] 分析ビューとウェアハウスのみ付与（raw 層には権限を渡さない）
+-- -------------------------------------------------------------------------------------------------
+GRANT SELECT ON VIEW tb_101.analytics.customer_loyalty_metrics_v TO ROLE us_analyst;
+GRANT SELECT ON VIEW tb_101.analytics.orders_v TO ROLE us_analyst;
+GRANT USAGE, OPERATE ON WAREHOUSE tb_analyst_wh TO ROLE us_analyst;
+
+-- -------------------------------------------------------------------------------------------------
+-- [1-4] 自分のユーザーにロールを付与
+-- -------------------------------------------------------------------------------------------------
+SET my_user = CURRENT_USER();
+GRANT ROLE us_analyst TO USER IDENTIFIER($my_user);
+
+-- -------------------------------------------------------------------------------------------------
+-- ▶ 確認ポイント: us_analyst で見えるもの
+-- -------------------------------------------------------------------------------------------------
+-- 付与された権限（USAGE・SELECT・WH のみ）
+SHOW GRANTS TO ROLE us_analyst;
+
+USE ROLE us_analyst;
+USE WAREHOUSE tb_analyst_wh;
+
+-- 国別の会員数 → 米国以外も含む 15 か国すべてが見える（US 46,300 / CA 28,302 …）
+SELECT country, COUNT(*) AS members
+FROM tb_101.analytics.customer_loyalty_metrics_v
+GROUP BY country
+ORDER BY members DESC;
+
+-- 氏名・メール・電話番号 → 平文のまま見えてしまう
+SELECT TOP 10 customer_id, first_name, last_name, e_mail, phone_number, city, country, total_sales
+FROM tb_101.analytics.customer_loyalty_metrics_v;
+
+-- 注文ビュー → 世界中のトラックの注文と、顧客の PII が JOIN されている
+SELECT TOP 10 order_id, order_ts, truck_brand_name, primary_city, country, first_name, last_name, e_mail, order_total
+FROM tb_101.analytics.orders_v
+WHERE customer_id IS NOT NULL;
+
+-- 考察: 分析ビューを渡しただけでは、15 か国分の PII が丸見え。
+--       分析ビューは raw_pos.truck（トラックの国）と raw_customer.customer_loyalty（会員の国・PII）を JOIN して作られている。
+--       ビューごとに対策するのではなく、データの源泉にさかのぼって制御する。
+--         ・個人を特定できる列 → STEP 2 で特定し、STEP 3 のマスキングポリシーで隠す
+--         ・担当外の国の行     → STEP 3 の行アクセスポリシーで絞る
+-- 補足: Snowflake のデータは保存時・通信時ともに常に暗号化されている。その上にロールとポリシーを重ねる。
 
 
 /*==================================================================================================
- 2. 自動タグ付けと PII 分類
-   分類プロファイル で PII カラムを自動検出し pii タグを付与する。
+ STEP 2. 機微データの分類と管理                                             （スライド P107–P112）
+   源泉 (raw) を自動分類し、どの列が PII かを特定して pii_type タグを付ける。
+   タグの値（PII の種別）は、STEP 3 でマスク方法を出し分けるのに使う。
 ==================================================================================================*/
 
 USE ROLE tb_data_steward;
+USE WAREHOUSE tb_dev_wh;
 
-CREATE TAG IF NOT EXISTS governance.pii
-    ALLOWED_VALUES 'TRUE', 'FALSE'
-    PROPAGATE = ON_DEPENDENCY_AND_DATA_MOVEMENT;
+-- -------------------------------------------------------------------------------------------------
+-- [2-1] タグ governance.pii_type を作成
+--       許容値: NAME / CONTACT / DOB / LOCATION
+--       PROPAGATE = ON_DEPENDENCY: 源泉の列に付けたタグが、harmonized / analytics のビューの列にも自動で付く
+-- -------------------------------------------------------------------------------------------------
+CREATE TAG IF NOT EXISTS tb_101.governance.pii_type
+    ALLOWED_VALUES 'NAME', 'CONTACT', 'DOB', 'LOCATION'
+    PROPAGATE = ON_DEPENDENCY
+    COMMENT = 'PII 種別。マスキング方法はこの値で決まる';
 
--- 分類プロファイルの作成 (auto_tag を true にすることで PII カラムへ自動的にタグが付与される)
-CREATE OR REPLACE SNOWFLAKE.DATA_PRIVACY.CLASSIFICATION_PROFILE
-  governance.tb_classification_profile(
+-- -------------------------------------------------------------------------------------------------
+-- [2-2] 分類プロファイルを作成
+--       auto_tag = true: 検出結果に応じてタグを自動付与する
+-- -------------------------------------------------------------------------------------------------
+CREATE SNOWFLAKE.DATA_PRIVACY.CLASSIFICATION_PROFILE IF NOT EXISTS
+  tb_101.governance.tb_pii_classification_profile(
     {
-      'minimum_object_age_for_classification_days': 0,   -- 作成直後のテーブルでも分類対象にする
-      'maximum_classification_validity_days': 30,        -- 分類結果の有効期間
+      'minimum_object_age_for_classification_days': 0,   -- 作成直後のテーブルも分類対象にする
+      'maximum_classification_validity_days': 30,
       'auto_tag': true
     });
 
--- タグマップ: 検出された PII セマンティックカテゴリに pii タグを自動付与
-CALL governance.tb_classification_profile!SET_TAG_MAP(
+-- -------------------------------------------------------------------------------------------------
+-- [2-3] タグマップ (SET_TAG_MAP) を設定
+--       検出されたセマンティックカテゴリ（システムタグ）→ pii_type タグ（カスタムタグ）の値
+--       システムタグにはポリシーを付けられないため、カスタムタグに変換する
+--         NAME → NAME ／ EMAIL・PHONE_NUMBER → CONTACT ／ DATE_OF_BIRTH → DOB ／ CITY・POSTAL_CODE → LOCATION
+-- -------------------------------------------------------------------------------------------------
+CALL tb_101.governance.tb_pii_classification_profile!SET_TAG_MAP(
   {'column_tag_map':[
-    {
-      'tag_name':'tb_101.governance.pii',
-      'tag_value':'TRUE',
-      'semantic_categories':['NAME', 'PHONE_NUMBER', 'POSTAL_CODE', 'DATE_OF_BIRTH', 'CITY', 'EMAIL']
-    }]});
+    {'tag_name':'tb_101.governance.pii_type', 'tag_value':'NAME',     'semantic_categories':['NAME']},
+    {'tag_name':'tb_101.governance.pii_type', 'tag_value':'CONTACT',  'semantic_categories':['EMAIL', 'PHONE_NUMBER']},
+    {'tag_name':'tb_101.governance.pii_type', 'tag_value':'DOB',      'semantic_categories':['DATE_OF_BIRTH']},
+    {'tag_name':'tb_101.governance.pii_type', 'tag_value':'LOCATION', 'semantic_categories':['CITY', 'POSTAL_CODE']}
+  ]});
 
--- スキーマまたはデータベースに適用する場合（オプション）:
--- ALTER DATABASE tb_101 SET CLASSIFICATION_PROFILE = 'tb_101.governance.tb_classification_profile';
--- ALTER SCHEMA tb_101.raw_customer SET CLASSIFICATION_PROFILE = 'tb_101.governance.tb_classification_profile';
+-- -------------------------------------------------------------------------------------------------
+-- [2-4] 自動分類を実行 (SYSTEM$CLASSIFY)
+--       源泉テーブル customer_loyalty を分類する（数秒〜数十秒かかります）
+-- -------------------------------------------------------------------------------------------------
+CALL SYSTEM$CLASSIFY('tb_101.raw_customer.customer_loyalty',
+                     'tb_101.governance.tb_pii_classification_profile');
 
--- customer_loyalty テーブルを自動分類 (実行に数秒かかります)
-CALL SYSTEM$CLASSIFY('tb_101.raw_customer.customer_loyalty', 'tb_101.governance.tb_classification_profile');
+-- -------------------------------------------------------------------------------------------------
+-- ▶ 確認ポイント: 列ごとの判定結果
+-- -------------------------------------------------------------------------------------------------
+-- Snowflake が判定したセマンティックカテゴリ / プライバシーカテゴリ（システムタグ）
+SELECT column_name, tag_name, tag_value
+FROM TABLE(tb_101.INFORMATION_SCHEMA.TAG_REFERENCES_ALL_COLUMNS(
+           'tb_101.raw_customer.customer_loyalty', 'TABLE'))
+WHERE tag_name IN ('SEMANTIC_CATEGORY', 'PRIVACY_CATEGORY')
+ORDER BY column_name, tag_name;
 
--- タグ付け結果の確認 (apply_method = CLASSIFIED となっていれば自動タグ付け成功)
-SELECT
-    column_name,
-    tag_database,
-    tag_schema,
-    tag_name,
-    tag_value,
-    apply_method
-FROM TABLE(
-    tb_101.INFORMATION_SCHEMA.TAG_REFERENCES_ALL_COLUMNS('tb_101.raw_customer.customer_loyalty', 'TABLE')
-)
-ORDER BY column_name, tag_database, tag_name;
+-- タグマップにより自動で付いた pii_type タグ（apply_method = CLASSIFIED）
+--   first_name / last_name → NAME、e_mail / phone_number → CONTACT、birthday_date → DOB、city → LOCATION
+--   country は PII タグを付けず、STEP 3 の行の絞り込みに使う
+SELECT column_name, tag_name, tag_value, apply_method
+FROM TABLE(tb_101.INFORMATION_SCHEMA.TAG_REFERENCES_ALL_COLUMNS(
+           'tb_101.raw_customer.customer_loyalty', 'TABLE'))
+WHERE tag_name = 'PII_TYPE'
+ORDER BY column_name;
 
--- タグ付けされた列のデータ型を確認
-SELECT c.column_name, c.data_type
-FROM tb_101.INFORMATION_SCHEMA.COLUMNS c
-JOIN TABLE(
-    tb_101.INFORMATION_SCHEMA.TAG_REFERENCES_ALL_COLUMNS('tb_101.raw_customer.customer_loyalty', 'TABLE')
-) t ON t.column_name = c.column_name
-WHERE c.table_schema = 'RAW_CUSTOMER'
-  AND c.table_name = 'CUSTOMER_LOYALTY'
-  AND t.tag_name = 'PII'
-ORDER BY c.column_name;
+-- 問いかけ: 分類の確からしさ (confidence) が低い列はあるか？
+--   postal_code（郵便番号）は国ごとに形式が異なるため confidence = LOW になりやすく、
+--   実行のたびに pii_type が付いたり付かなかったりする（上の SYSTEM$CLASSIFY の結果で confidence を確認）。
+--   業務上 PII として扱うべき列は、人が判断して手動でタグを付ける（apply_method = MANUAL）。
+--   ※ 手動で付けた後に SYSTEM$CLASSIFY を再実行すると MANUALLY_APPLIED_VALUE_PRESENT エラーになるため、
+--     試す場合はクリーンアップ後に再実行すること。
+-- ALTER TABLE tb_101.raw_customer.customer_loyalty
+--     MODIFY COLUMN postal_code SET TAG tb_101.governance.pii_type = 'LOCATION';
 
+-- 発展の問いかけ: gender / marital_status / country（準識別子）はタグを付けずに残している。
+--   分析に使うのか、隠すのかは業務判断。
 
-/*==================================================================================================
- 3. Dynamic Masking Policy (カラムレベルセキュリティ)
-   pii タグに紐付くマスキングポリシーで、ACCOUNTADMIN / TB_ADMIN / TB_DATA_ENGINEER / TB_DATA_STEWARD 以外には PII を難読化する。
-==================================================================================================*/
-
-USE ROLE tb_data_steward;
-
--- 文字列型 PII 用 (TB 系ロールは生値を参照、その他は '****MASKED****' で表示)
-CREATE OR REPLACE MASKING POLICY governance.mask_string_pii AS (original_value STRING)
-RETURNS STRING ->
-  CASE
-    WHEN original_value IS NULL THEN NULL
-    WHEN NOT (IS_ROLE_IN_SESSION('ACCOUNTADMIN') OR IS_ROLE_IN_SESSION('TB_ADMIN')
-              OR IS_ROLE_IN_SESSION('TB_DATA_ENGINEER') OR IS_ROLE_IN_SESSION('TB_DATA_STEWARD'))
-      THEN '****MASKED****'
-    ELSE original_value
-  END;
-
--- DATE 型 PII 用 (TB 系ロールは生値を参照、その他は年初日に丸めて表示)
-CREATE OR REPLACE MASKING POLICY governance.mask_date_pii AS (original_value DATE)
-RETURNS DATE ->
-  CASE
-    WHEN original_value IS NULL THEN NULL
-    WHEN NOT (IS_ROLE_IN_SESSION('ACCOUNTADMIN') OR IS_ROLE_IN_SESSION('TB_ADMIN')
-              OR IS_ROLE_IN_SESSION('TB_DATA_ENGINEER') OR IS_ROLE_IN_SESSION('TB_DATA_STEWARD'))
-      THEN DATE_TRUNC('year', original_value)
-    ELSE original_value
-  END;
-
--- pii タグに両マスキングポリシーを関連付ける
-ALTER TAG governance.pii SET
-    MASKING POLICY governance.mask_string_pii,
-    MASKING POLICY governance.mask_date_pii;
-
--- 動作確認 1: us_analyst ロール → PII カラムがマスクされる
-USE ROLE us_analyst;
-USE WAREHOUSE tb_analyst_wh;
-SELECT TOP 100 * FROM tb_101.raw_customer.customer_loyalty;
-
--- 動作確認 2: TB_ADMIN ロール → 元の値がそのまま表示される
-USE ROLE tb_admin;
-USE WAREHOUSE tb_dev_wh;
-SELECT TOP 100 * FROM tb_101.raw_customer.customer_loyalty;
+-- 発展: スキーマに分類プロファイルを設定すると、今後作るテーブルも自動で分類される
+-- ALTER SCHEMA tb_101.raw_customer SET CLASSIFICATION_PROFILE = 'tb_101.governance.tb_pii_classification_profile';
 
 
 /*==================================================================================================
- 4. Row Access Policy (行レベルセキュリティ)
-   us_analyst / ja_analyst の参照可能な行を国で制限する。
-   ACCOUNTADMIN / TB_ADMIN / TB_DATA_ENGINEER / TB_DATA_STEWARD は全行参照可能。
+ STEP 3. データ保護ポリシーの適用                                           （スライド P113–P116）
+   列はマスキングポリシー（タグに付与）、行は行アクセスポリシー（テーブルに付与）で制御する。
+   どちらも源泉にかけるため、harmonized / analytics のビューは修正不要。
+   評価の順序: 行アクセスポリシーで行を絞ってから、マスキングポリシーで列を隠す。
 ==================================================================================================*/
 
 USE ROLE tb_data_steward;
 USE WAREHOUSE tb_dev_wh;
 
--- ポリシーマップテーブル: ロール ↔ 参照可能な国の対応表
-CREATE OR REPLACE TABLE governance.row_policy_map
-    (role STRING, country_permission STRING);
+-- -------------------------------------------------------------------------------------------------
+-- [3-1] マスキングポリシーを作成（列）
+--       データ型ごとに 1 つ: pii_type_mask_string / pii_type_mask_date
+--       SYSTEM$GET_TAG_ON_CURRENT_COLUMN で「その列に付いている pii_type の値」を見て、マスク方法を変える
+-- -------------------------------------------------------------------------------------------------
 
-INSERT INTO governance.row_policy_map VALUES
-    ('US_ANALYST', 'United States'),
-    ('JA_ANALYST', 'Japan');
+-- 文字列用
+CREATE MASKING POLICY IF NOT EXISTS tb_101.governance.pii_type_mask_string
+    AS (v STRING) RETURNS STRING -> v;
+ALTER MASKING POLICY tb_101.governance.pii_type_mask_string SET BODY ->
+  CASE
+    WHEN CURRENT_ROLE() <> 'US_ANALYST' THEN v                          -- 対象ロール以外は影響なし
+    WHEN v IS NULL THEN NULL
+    -- 連絡先: メールはドメインだけ、電話は下 4 桁だけ残す
+    WHEN SYSTEM$GET_TAG_ON_CURRENT_COLUMN('tb_101.governance.pii_type') = 'CONTACT' AND CONTAINS(v, '@')
+      THEN '****' || SUBSTR(v, POSITION('@' IN v))
+    WHEN SYSTEM$GET_TAG_ON_CURRENT_COLUMN('tb_101.governance.pii_type') = 'CONTACT'
+      THEN '***-****-' || RIGHT(REGEXP_REPLACE(v, '[^0-9]', ''), 4)
+    -- 所在地: 地域分析に使うため市区町村は見せる（数字を含む郵便番号はマスク）
+    WHEN SYSTEM$GET_TAG_ON_CURRENT_COLUMN('tb_101.governance.pii_type') = 'LOCATION' AND NOT REGEXP_LIKE(v, '.*[0-9].*')
+      THEN v
+    ELSE '****MASKED****'
+  END;
 
--- 行アクセスポリシーの作成
--- バイパス: ACCOUNTADMIN / TB_ADMIN / TB_DATA_ENGINEER / TB_DATA_STEWARD は全行参照可能
--- マップ登録済み（US_ANALYST / JA_ANALYST）: 許可された国のみ
--- マップ未登録のその他ロール: 0 件
-CREATE OR REPLACE ROW ACCESS POLICY governance.customer_loyalty_policy
-    AS (country STRING) RETURNS BOOLEAN ->
-        (IS_ROLE_IN_SESSION('ACCOUNTADMIN') OR IS_ROLE_IN_SESSION('TB_ADMIN')
-         OR IS_ROLE_IN_SESSION('TB_DATA_ENGINEER') OR IS_ROLE_IN_SESSION('TB_DATA_STEWARD'))
-        OR EXISTS (
-            SELECT 1
-            FROM governance.row_policy_map rp
-            WHERE rp.role = CURRENT_ROLE()
-              AND rp.country_permission = country
-        );
+-- 日付用: 誕生日は年だけ残す（年代分析は可能）
+CREATE MASKING POLICY IF NOT EXISTS tb_101.governance.pii_type_mask_date
+    AS (v DATE) RETURNS DATE -> v;
+ALTER MASKING POLICY tb_101.governance.pii_type_mask_date SET BODY ->
+  CASE
+    WHEN CURRENT_ROLE() <> 'US_ANALYST' THEN v
+    ELSE DATE_TRUNC('year', v)
+  END;
 
--- customer_loyalty テーブルの country カラムにポリシーを適用する
-ALTER TABLE raw_customer.customer_loyalty
-    ADD ROW ACCESS POLICY governance.customer_loyalty_policy ON (country);
+-- -------------------------------------------------------------------------------------------------
+-- [3-2] タグにポリシーを付与（ALTER TAG pii_type SET MASKING POLICY …）
+--       タグが付いた列（伝播先のビューの列を含む）がすべて自動で保護される
+--       すでに付いている場合はスキップ
+-- -------------------------------------------------------------------------------------------------
+EXECUTE IMMEDIATE $$
+BEGIN
+    ALTER TAG tb_101.governance.pii_type SET
+        MASKING POLICY tb_101.governance.pii_type_mask_string,
+        MASKING POLICY tb_101.governance.pii_type_mask_date;
+EXCEPTION
+    WHEN OTHER THEN RETURN 'スキップ（付与済みなら問題なし）: ' || SQLERRM;
+END;
+$$;
 
--- 動作確認 1: US_ANALYST → 米国の顧客のみ表示される
+-- （途中確認）us_analyst → STEP 1 と同じクエリで、タグの値ごとに異なるマスク（まだ 15 か国分が見える）
 USE ROLE us_analyst;
 USE WAREHOUSE tb_analyst_wh;
-SELECT TOP 100 * FROM tb_101.raw_customer.customer_loyalty;
+SELECT TOP 10 customer_id, first_name, last_name, e_mail, phone_number, city, country, total_sales
+FROM tb_101.analytics.customer_loyalty_metrics_v;
 
--- 動作確認 2: JA_ANALYST → 日本の顧客のみ表示される
-USE ROLE ja_analyst;
-SELECT TOP 100 * FROM tb_101.raw_customer.customer_loyalty;
+-- -------------------------------------------------------------------------------------------------
+-- [3-3] 行アクセスポリシーを作成（行）
+--       対応表 country_access_map（ロール → 見てよい国）に US_ANALYST → United States を登録し、
+--       country_rap は「対応表にある国だけ TRUE」を返す。担当国が増えたら対応表に行を足すだけ。
+-- -------------------------------------------------------------------------------------------------
+USE ROLE tb_data_steward;
+USE WAREHOUSE tb_dev_wh;
 
--- 動作確認 3: TB_DATA_ENGINEER → バイパスのため全行参照可能
+-- 対応表: ロール → 見てよい国
+CREATE TABLE IF NOT EXISTS tb_101.governance.country_access_map (
+    role_name STRING,
+    country   STRING
+) COMMENT = '行アクセスポリシーの対応表: ロールごとに見てよい国';
+
+-- 再実行しても重複しないよう、入れ直す
+DELETE FROM tb_101.governance.country_access_map WHERE role_name = 'US_ANALYST';
+INSERT INTO tb_101.governance.country_access_map VALUES ('US_ANALYST', 'United States');
+
+-- 行アクセスポリシー
+--   ポリシーは所有者 (tb_data_steward) の権限で評価されるため、us_analyst に対応表の参照権限は不要
+CREATE ROW ACCESS POLICY IF NOT EXISTS tb_101.governance.country_rap
+    AS (c STRING) RETURNS BOOLEAN -> TRUE;
+ALTER ROW ACCESS POLICY tb_101.governance.country_rap SET BODY ->
+  CURRENT_ROLE() <> 'US_ANALYST'                                      -- 対象ロール以外は影響なし
+  OR EXISTS (
+      SELECT 1 FROM tb_101.governance.country_access_map m
+      WHERE m.role_name = CURRENT_ROLE()
+        AND m.country   = c
+  );
+
+-- -------------------------------------------------------------------------------------------------
+-- [3-4] 源泉の 2 テーブルに付与: truck(country) と customer_loyalty(country)
+--       1 つのポリシーを、国の列を持つ 2 つの源泉（トラックと会員）に付ける
+--       → 注文ビュー (orders_v) は truck を JOIN しているため、ビューを修正せずに米国の注文だけになる
+-- -------------------------------------------------------------------------------------------------
+
+-- スチュワードがトラックのテーブルにポリシーを付けられるよう、raw_pos スキーマの USAGE を付与
+-- （データの参照権限は渡さない。ポリシーの適用は APPLY ROW ACCESS POLICY 権限で行う）
+USE ROLE securityadmin;
+GRANT USAGE ON SCHEMA tb_101.raw_pos TO ROLE tb_data_steward;
+
+-- すでに付いている場合はスキップ
+USE ROLE tb_data_steward;
+EXECUTE IMMEDIATE $$
+BEGIN
+    ALTER TABLE tb_101.raw_pos.truck ADD ROW ACCESS POLICY tb_101.governance.country_rap ON (country);
+EXCEPTION
+    WHEN OTHER THEN RETURN 'スキップ（付与済みなら問題なし）: ' || SQLERRM;
+END;
+$$;
+EXECUTE IMMEDIATE $$
+BEGIN
+    ALTER TABLE tb_101.raw_customer.customer_loyalty ADD ROW ACCESS POLICY tb_101.governance.country_rap ON (country);
+EXCEPTION
+    WHEN OTHER THEN RETURN 'スキップ（付与済みなら問題なし）: ' || SQLERRM;
+END;
+$$;
+
+-- -------------------------------------------------------------------------------------------------
+-- ▶ 確認ポイント: ロールごとの見え方
+--                    us_analyst                          tb_data_engineer
+--     国別の会員数   United States のみ（46,300）        15 か国
+--     メール・電話   ****@ymail.com / ***-****-1987      平文
+--     氏名           ****MASKED****                      平文
+--     注文ビュー     米国トラックの注文のみ              全世界
+-- -------------------------------------------------------------------------------------------------
+USE ROLE us_analyst;
+USE WAREHOUSE tb_analyst_wh;
+
+-- 国別の会員数 → STEP 1 と同じクエリで、United States だけになる
+SELECT country, COUNT(*) AS members
+FROM tb_101.analytics.customer_loyalty_metrics_v
+GROUP BY country
+ORDER BY members DESC;
+
+-- 米国の会員だけ、PII はマスクされた状態で見える
+SELECT TOP 10 customer_id, first_name, last_name, e_mail, phone_number, city, country, total_sales
+FROM tb_101.analytics.customer_loyalty_metrics_v;
+
+-- 注文ビュー → ビューを修正せずに、米国のトラックの注文だけ・PII はマスク
+SELECT TOP 10 order_id, order_ts, truck_brand_name, primary_city, country, first_name, last_name, e_mail, order_total
+FROM tb_101.analytics.orders_v
+WHERE customer_id IS NOT NULL;
+
+-- データエンジニア → これまでどおり全世界のデータを生値で参照できる（ETL・品質確認の業務に必要）
 USE ROLE tb_data_engineer;
 USE WAREHOUSE tb_de_wh;
-SELECT country, COUNT(*) AS cnt
+SELECT country, COUNT(*) AS members
 FROM tb_101.raw_customer.customer_loyalty
 GROUP BY country
-ORDER BY cnt DESC;
+ORDER BY members DESC;
+
+SELECT TOP 10 first_name, last_name, e_mail, phone_number, city, postal_code, birthday_date, country
+FROM tb_101.raw_customer.customer_loyalty;
+
+-- 発展: 担当国が増えたら、対応表に 1 行足すだけ（ポリシーもビューも変更不要）
+-- USE ROLE tb_data_steward;
+-- INSERT INTO tb_101.governance.country_access_map VALUES ('US_ANALYST', 'Canada');
+
+-- 発展の問いかけ: 注文ビューの franchisee_first_name / franchisee_last_name（フランチャイズオーナーの氏名）は守るべき？
+--   raw_pos.franchise を分類するとどうなるか、試してみよう。
+
+-- 補足: ポリシーは AI 経由のクエリにも同じように効く。
+--   Snowsight の CoCo パネルでロールを US_ANALYST にして「会員数を国別に教えて」と聞いても、米国だけ・PII はマスク済みで返る。
 
 
 /*==================================================================================================
- 5. クリーンアップ
-   本ハンズオンで作成したオブジェクトを削除し、環境を元の状態に戻す。
+ STEP 4. 確かめる — どこに何のタグ / ポリシーが効いているか                    （スライド P117）
 ==================================================================================================*/
+
+USE ROLE tb_data_steward;
+USE WAREHOUSE tb_dev_wh;
+
+-- 源泉の列に付いているタグ
+SELECT column_name, tag_name, tag_value, apply_method
+FROM TABLE(tb_101.INFORMATION_SCHEMA.TAG_REFERENCES_ALL_COLUMNS(
+           'tb_101.raw_customer.customer_loyalty', 'TABLE'))
+WHERE tag_name = 'PII_TYPE'
+ORDER BY column_name;
+
+-- 伝播: analytics のビューの列にも同じタグが付いている（apply_method = PROPAGATED）
+USE ROLE tb_data_engineer;
+SELECT column_name, tag_name, tag_value, apply_method
+FROM TABLE(tb_101.INFORMATION_SCHEMA.TAG_REFERENCES_ALL_COLUMNS(
+           'tb_101.analytics.customer_loyalty_metrics_v', 'TABLE'))
+WHERE tag_name = 'PII_TYPE'
+ORDER BY column_name;
+
+-- 源泉のテーブルに効いているポリシー（タグ経由のマスキングと行アクセスポリシー）
+USE ROLE tb_data_steward;
+SELECT policy_name, policy_kind, ref_column_name, tag_name, policy_status
+FROM TABLE(tb_101.INFORMATION_SCHEMA.POLICY_REFERENCES(
+           ref_entity_name   => 'tb_101.raw_customer.customer_loyalty',
+           ref_entity_domain => 'table'));
+
+SELECT policy_name, policy_kind, ref_column_name, policy_status
+FROM TABLE(tb_101.INFORMATION_SCHEMA.POLICY_REFERENCES(
+           ref_entity_name   => 'tb_101.raw_pos.truck',
+           ref_entity_domain => 'table'));
+
+
+/*==================================================================================================
+ STEP 5. クリーンアップ
+   後続の章の前に必ず実行する（ポリシーは US_ANALYST 限定だが、環境を元に戻しておく）。
+   付与を解除してから削除する順序に注意。繰り返し実行してもエラーにならないようにしている。
+==================================================================================================*/
+
 USE ROLE accountadmin;
 
--- Row Access Policy を解除して削除
-ALTER TABLE tb_101.raw_customer.customer_loyalty
-    DROP ROW ACCESS POLICY tb_101.governance.customer_loyalty_policy;
-DROP ROW ACCESS POLICY IF EXISTS tb_101.governance.customer_loyalty_policy;
-DROP TABLE IF EXISTS tb_101.governance.row_policy_map;
+-- 行アクセスポリシー（テーブルから外す → ポリシー削除 → 対応表削除）
+-- 外す操作はポリシー名を解決するため、削除済み（2 回目以降のクリーンアップ）の場合はスキップする
+EXECUTE IMMEDIATE $$
+BEGIN
+    ALTER TABLE tb_101.raw_pos.truck DROP ROW ACCESS POLICY tb_101.governance.country_rap;
+EXCEPTION
+    WHEN OTHER THEN RETURN 'スキップ（付いていなければ問題なし）: ' || SQLERRM;
+END;
+$$;
+EXECUTE IMMEDIATE $$
+BEGIN
+    ALTER TABLE tb_101.raw_customer.customer_loyalty DROP ROW ACCESS POLICY tb_101.governance.country_rap;
+EXCEPTION
+    WHEN OTHER THEN RETURN 'スキップ（付いていなければ問題なし）: ' || SQLERRM;
+END;
+$$;
+DROP ROW ACCESS POLICY IF EXISTS tb_101.governance.country_rap;
+DROP TABLE IF EXISTS tb_101.governance.country_access_map;
 
--- Masking Policy をタグから外して削除
-ALTER TAG tb_101.governance.pii UNSET
-    MASKING POLICY tb_101.governance.mask_string_pii,
-    MASKING POLICY tb_101.governance.mask_date_pii;
-DROP MASKING POLICY IF EXISTS tb_101.governance.mask_string_pii;
-DROP MASKING POLICY IF EXISTS tb_101.governance.mask_date_pii;
+-- マスキングポリシー（タグから外す → 削除）
+EXECUTE IMMEDIATE $$
+BEGIN
+    ALTER TAG IF EXISTS tb_101.governance.pii_type UNSET
+        MASKING POLICY tb_101.governance.pii_type_mask_string,
+        MASKING POLICY tb_101.governance.pii_type_mask_date;
+EXCEPTION
+    WHEN OTHER THEN RETURN 'スキップ（削除済みなら問題なし）: ' || SQLERRM;
+END;
+$$;
+DROP MASKING POLICY IF EXISTS tb_101.governance.pii_type_mask_string;
+DROP MASKING POLICY IF EXISTS tb_101.governance.pii_type_mask_date;
 
--- 分類プロファイルとタグの削除
-DROP SNOWFLAKE.DATA_PRIVACY.CLASSIFICATION_PROFILE IF EXISTS tb_101.governance.tb_classification_profile;
-DROP TAG IF EXISTS tb_101.governance.pii;
+-- 分類プロファイルとタグ（タグを削除すると、伝播先も含めて列に付いた参照が外れる）
+DROP SNOWFLAKE.DATA_PRIVACY.CLASSIFICATION_PROFILE IF EXISTS tb_101.governance.tb_pii_classification_profile;
+DROP TAG IF EXISTS tb_101.governance.pii_type;
 
--- カスタムロールの削除
+-- STEP 3 で追加した権限と、STEP 1 で作成したロール
+USE ROLE securityadmin;
+REVOKE USAGE ON SCHEMA tb_101.raw_pos FROM ROLE tb_data_steward;
+
 USE ROLE useradmin;
-DROP ROLE IF EXISTS tb_data_steward;
 DROP ROLE IF EXISTS us_analyst;
-DROP ROLE IF EXISTS ja_analyst;
 
--- セカンダリーロールの設定を元に戻す（ユーザーのデフォルトは ALL）
+-- セカンダリロールを元に戻す（ユーザーのデフォルトは ALL）
 USE SECONDARY ROLES ALL;

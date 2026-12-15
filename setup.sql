@@ -814,3 +814,46 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE tb_101.public.ai_playground_file_m
 -- Git Repository の参照権限
 GRANT READ ON GIT REPOSITORY tb_101.public.ztsja_repo TO ROLE tb_dev;
 GRANT READ ON GIT REPOSITORY tb_101.public.ztsja_repo TO ROLE tb_data_engineer;
+
+/*--
+ • データガバナンス責任者ロール (tb_data_steward) のセットアップ（「Horizon によるガバナンス」の章で使用）
+   データは所有せず、タグ・ポリシー・分類プロファイルの作成と適用だけを行うロール
+--*/
+
+USE ROLE useradmin;
+CREATE ROLE IF NOT EXISTS tb_data_steward
+    COMMENT = 'Tasty Bytes データガバナンス責任者（データは非所有。タグとポリシーで統治）';
+
+USE ROLE securityadmin;
+
+-- ロール階層: SYSADMIN 配下に接続する
+GRANT ROLE tb_data_steward TO ROLE sysadmin;
+
+-- コンピュートとデータ参照（所有はしない）
+GRANT USAGE, OPERATE ON WAREHOUSE tb_dev_wh TO ROLE tb_data_steward;
+GRANT USAGE ON DATABASE tb_101 TO ROLE tb_data_steward;
+GRANT USAGE ON SCHEMA tb_101.raw_customer TO ROLE tb_data_steward;
+GRANT USAGE ON SCHEMA tb_101.analytics TO ROLE tb_data_steward;
+GRANT SELECT ON ALL TABLES IN SCHEMA tb_101.raw_customer TO ROLE tb_data_steward;
+
+-- 統治オブジェクト（タグ・ポリシー・対応表・分類プロファイル）の作成先
+GRANT USAGE, CREATE TAG, CREATE MASKING POLICY, CREATE ROW ACCESS POLICY, CREATE TABLE
+    ON SCHEMA tb_101.governance TO ROLE tb_data_steward;
+GRANT CREATE SNOWFLAKE.DATA_PRIVACY.CLASSIFICATION_PROFILE
+    ON SCHEMA tb_101.governance TO ROLE tb_data_steward;
+
+-- 自動分類
+GRANT EXECUTE AUTO CLASSIFICATION ON SCHEMA tb_101.raw_customer TO ROLE tb_data_steward;
+
+-- 実行ユーザーに付与
+SET my_user = CURRENT_USER();
+GRANT ROLE tb_data_steward TO USER IDENTIFIER($my_user);
+
+-- アカウントレベルの適用権限
+USE ROLE accountadmin;
+GRANT APPLY TAG ON ACCOUNT TO ROLE tb_data_steward;
+GRANT APPLY MASKING POLICY ON ACCOUNT TO ROLE tb_data_steward;
+GRANT APPLY ROW ACCESS POLICY ON ACCOUNT TO ROLE tb_data_steward;
+
+-- 自動分類（SNOWFLAKE データベースロールの付与は ACCOUNTADMIN で行う）
+GRANT DATABASE ROLE SNOWFLAKE.CLASSIFICATION_ADMIN TO ROLE tb_data_steward;
