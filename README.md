@@ -32,7 +32,7 @@ Zero to Snowflake クイックスタートへようこそ！
 
   - **Vignette 1: Snowflake 入門:** 仮想ウェアハウス、キャッシュ、クローニング、タイムトラベルの基礎。
   - **Vignette 2: シンプルなデータパイプライン:** ダイナミックテーブルを使った半構造化データの取り込みと変換方法。
-  - **Vignette 3: Horizon によるガバナンス:** ロール、分類、マスキング、行アクセスポリシーでデータを保護する方法。
+  - **Vignette 3: Horizon によるガバナンス:** ロール、自動分類、タグベースマスキング、行アクセスポリシーでデータを保護する方法。
   - **Vignette 4: Snowflake Cortex AI:** 実験、スケーラブルな分析、AI 支援開発、会話型ビジネスインテリジェンスのために Snowflake の包括的な AI 機能を活用する方法。
   - **Vignette 5: アプリとコラボレーション:** Snowflake マーケットプレイスを活用して、内部データをサードパーティデータセットで強化する方法。
 
@@ -793,389 +793,116 @@ Snowflake には Snowsight に統合された AI エージェント **CoCo (Cort
 
 ### 概要
 
-このビネットでは、Snowflake Horizon の強力なガバナンス機能のいくつかを探ります。ロールベースのアクセス制御（RBAC）の確認から始まり、自動データ分類、カラムレベルセキュリティのためのタグベースのマスキングポリシー、行アクセスポリシー、タグ伝播による下流オブジェクトへの自動ガバナンス継承、データ品質モニタリング、そして最後にトラストセンターによるアカウント全体のセキュリティ監視まで学びます。
+このビネットでは、「**米国のマーケティング担当に、米国の会員とトラック売上を分析させてほしい**」という依頼を起点に、データガバナンス責任者（`tb_data_steward`）が権限とセキュリティを 1 つずつ設定していきます。Tasty Bytes は 15 か国でフードトラックを展開しており、最大の市場は米国（5 都市・トラック 75 台・会員約 4.6 万人）です。まず分析ビューの読み取り権限だけを渡し、そこで見えてしまった「担当外の国のデータ」と「個人情報（PII）」を、データの源泉で制御します。
+
+```
+raw_pos.truck / raw_customer.customer_loyalty   ← 分類・タグ・ポリシーはここにかける（守るのは源泉）
+  └ harmonized.*_v                              ← ビューは修正しない
+      └ analytics.*_v                           ← 米国アナリストが参照する（見せるのは分析ビュー）
+```
+
+| ステップ | やること | 確認すること |
+|---|---|---|
+| 1. アナリストロールの作成と権限付与 | `us_analyst` に analytics のビューと WH だけを付与 | 15 か国分のデータと PII が平文のまま見える |
+| 2. 機微データの分類と管理 | 源泉を自動分類し、`pii_type` タグを付与 | どの列が PII か（識別子 / 準識別子） |
+| 3. データ保護ポリシーの適用 | 列: タグにマスキングポリシーを付ける<br>行: 行アクセスポリシーで米国だけに絞る | 米国アナリストには米国の行だけ・PII はマスク／データエンジニアは全世界を平文で参照できる |
+| 4. 確かめる | タグ・ポリシーの適用状況を参照 | どの列・テーブルに何が効いているか |
+| 5. クリーンアップ | 作成したタグ・ポリシー・対応表・ロールを削除 | 後続の章に影響が残らない |
+
+SQL ファイルの各ステップは、スライドの「実装内容」と同じ番号（`[1-1]`〜`[3-4]`）で区切り、最後に「▶ 確認ポイント」のクエリを置いています。
+
+> **ポリシー設計方針**: 本章のポリシーは「現在のロール（`CURRENT_ROLE`）が `US_ANALYST` のとき」だけ制限します。`tb_admin` / `tb_data_engineer` / `tb_dev` / `tb_analyst` / SYSADMIN / ACCOUNTADMIN の見え方は変わりません。末尾のクリーンアップで作成したオブジェクトはすべて削除されます。
 
 ### 学習内容
-- Snowflake でのロールベースのアクセス制御（RBAC）の基礎。
-- 機密データを自動的に分類してタグ付けする方法。
-- ダイナミックデータマスキングによるカラムレベルセキュリティの実装方法。
-- 行アクセスポリシーによる行レベルセキュリティの実装方法。
-- タグ伝播（Tag Propagation）でビューや派生テーブルにガバナンスを自動継承させる方法。
-- トラストセンターによるアカウントセキュリティの監視方法。
+- 最小権限の原則に基づくロール（RBAC）の作成と権限付与。
+- 自動分類で PII 列を検出し、タグを自動で付与する方法。
+- タグの値に応じてマスク方法を出し分けるタグベースマスキング。
+- 対応表を使った行アクセスポリシーで、ロールごとに見てよい行を絞る方法。
 
 ### 構築するもの
-- カスタムの特権ロール（`tb_data_steward`）。
-- PII の自動タグ付けのためのデータ分類プロファイル。
-- `PROPAGATE` 設定済みの PII タグと、文字列・日付カラム用のタグベースマスキングポリシー。
-- 国別にデータの可視性を制限する行アクセスポリシー。
-- 上流テーブルからタグ・ポリシーが自動伝播する下流ビュー。
+- 米国マーケティング担当アナリストロール（`us_analyst`）。
+- PII 種別タグ（`pii_type`）と、タグを自動付与する分類プロファイル。
+- 文字列・日付用のタグベースマスキングポリシー。
+- ロールと国の対応表（`country_access_map`）と、それを参照する行アクセスポリシー（`country_rap`）。
+
+### 前提条件
+- `setup.sql` 実行済み（データガバナンス責任者ロール `tb_data_steward` は `setup.sql` で作成済み）。
+- Enterprise Edition 以上。
+- SQL ファイルは何度でも再実行できます（末尾のクリーンアップも繰り返し実行可能）。**後続の章に進む前に、末尾のクリーンアップを必ず実行してください。**
 
 ### SQL コードを取得して SQL ファイルに貼り付けます。
 
 **この[ファイル](https://github.com/sfc-gh-kshimada/ZeroToSnowflake_JA/blob/main/scripts/vignette-3.sql)の SQL を新しい SQL ファイルにコピーして貼り付け、Snowflake で手順に沿って進めてください。**
 
-**SQL ファイルの最後まで到達したら、[ステップ 29 - Snowflake Cortex AI](/en/developers/guides/zero-to-snowflake/)にスキップできます。**
+### ステップ 1 - アナリストロールの作成と権限付与
 
-### ロールとアクセス制御
+`useradmin` / `securityadmin` で `us_analyst` を作成し（`[1-1]`）、分析に必要な最小権限（`[1-2]` `tb_101` と `analytics` スキーマの `USAGE`、`[1-3]` `analytics.customer_loyalty_metrics_v` と `analytics.orders_v` の `SELECT`、`tb_analyst_wh` の使用権）だけを付与し、`[1-4]` 自分のユーザーにロールを付与します。raw 層への権限は渡しません。
 
+> **[アクセス制御の概要](https://docs.snowflake.com/ja/user-guide/security-access-control-overview)**: アクセス権限はロールに割り当て、そのロールをユーザーに割り当てます。
 
-#### 概要
+それでも、国別に会員数を数えると 15 か国分が見え、氏名・メール・電話番号も平文のままです。分析ビューは `raw_pos.truck`（トラックの国）と `raw_customer.customer_loyalty`（会員の国と PII）を JOIN して作られているためです。ビューごとに対策するのではなく、源泉にさかのぼって制御します。
 
-Snowflake のセキュリティモデルは、ロールベースのアクセス制御（RBAC）と裁量的アクセス制御（DAC）のフレームワークに基づいています。アクセス権限はロールに割り当てられ、そのロールがユーザーに割り当てられます。これによりオブジェクトのセキュリティ保護のための強力で柔軟な階層が作成されます。
+### ステップ 2 - 機微データの分類と管理
 
-> 
-> **[アクセス制御の概要](https://docs.snowflake.com/ja/user-guide/security-access-control-overview)**: セキュアなオブジェクト、ロール、権限、ユーザーを含む Snowflake のアクセス制御の主要概念の詳細については、こちらを参照してください。
-
-#### ステップ 1 - コンテキストの設定と既存ロールの確認
-
-まず、この演習のコンテキストを設定し、アカウントに既存するロールを確認しましょう。
+`tb_data_steward` で `[2-1]` PII 種別タグ `pii_type`（値: `NAME` / `CONTACT` / `DOB` / `LOCATION`）と `[2-2]` 分類プロファイルを作成し、`[2-3]` タグマップを設定してから、`[2-4]` `SYSTEM$CLASSIFY` で源泉の `customer_loyalty` を分類します。タグマップにより、検出されたセマンティックカテゴリに応じて `pii_type` が自動で付与されます。
 
 ```sql
-USE ROLE useradmin;
-USE DATABASE tb_101;
-USE WAREHOUSE tb_dev_wh;
-
-SHOW ROLES;
-```
-
-#### ステップ 2 - カスタムロールの作成
-
-カスタムの `tb_data_steward` ロールを作成します。このロールは顧客データの管理と保護を担当します。
-
-```sql
-CREATE OR REPLACE ROLE tb_data_steward
-    COMMENT = 'Custom Role';
-```
-
-システムロールとカスタムロールの典型的な階層は次のようになります：
-
-```
-                                +---------------+
-                                | ACCOUNTADMIN  |
-                                +---------------+
-                                  ^    ^     ^
-                                  |    |     |
-                    +-------------+-+  |    ++-------------+
-                    | SECURITYADMIN |  |    |   SYSADMIN   |<------------+
-                    +---------------+  |    +--------------+             |
-                            ^          |     ^        ^                  |
-                            |          |     |        |                  |
-                    +-------+-------+  |     |  +-----+-------+  +-------+-----+
-                    |   USERADMIN   |  |     |  | CUSTOM ROLE |  | CUSTOM ROLE |
-                    +---------------+  |     |  +-------------+  +-------------+
-                            ^          |     |      ^              ^      ^
-                            |          |     |      |              |      |
-                            |          |     |      |              |    +-+-----------+
-                            |          |     |      |              |    | CUSTOM ROLE |
-                            |          |     |      |              |    +-------------+
-                            |          |     |      |              |           ^
-                            |          |     |      |              |           |
-                            +----------+-----+---+--+--------------+-----------+
-                                                 |
-                                            +----+-----+
-                                            |  PUBLIC  |
-                                            +----------+
-```
-Snowflake システム定義ロールの定義：
-
-- **ORGADMIN**: 組織レベルの操作を管理するロール。
-- **ACCOUNTADMIN**: システムの最上位ロールで、アカウント内の限られた/管理されたユーザーにのみ付与する必要があります。
-- **SECURITYADMIN**: グローバルに任意のオブジェクト付与を管理し、ユーザーとロールを作成・監視・管理できるロール。
-- **USERADMIN**: ユーザーとロールの管理専用のロール。
-- **SYSADMIN**: アカウントでウェアハウスとデータベースを作成する権限を持つロール。
-- **PUBLIC**: すべてのユーザーとロールに自動的に付与される疑似ロール。セキュアなオブジェクトを所有でき、所有するものはアカウントの他のすべてのユーザーとロールが利用できます。
-
-#### ステップ 3 - カスタムロールへの権限付与
-
-権限を付与しないとロールでは何もできません。`securityadmin` ロールに切り替えて、新しい `tb_data_steward` ロールにウェアハウスの使用とデータベーススキーマおよびテーブルへのアクセスに必要な権限を付与しましょう。
-
-```sql
-USE ROLE securityadmin;
-
--- ウェアハウス使用権限を付与
-GRANT OPERATE, USAGE ON WAREHOUSE tb_dev_wh TO ROLE tb_data_steward;
-
--- データベースとスキーマの使用権限を付与
-GRANT USAGE ON DATABASE tb_101 TO ROLE tb_data_steward;
-GRANT USAGE ON ALL SCHEMAS IN DATABASE tb_101 TO ROLE tb_data_steward;
-
--- テーブルレベルの権限を付与
-GRANT SELECT ON ALL TABLES IN SCHEMA raw_customer TO ROLE tb_data_steward;
-GRANT ALL ON SCHEMA governance TO ROLE tb_data_steward;
-GRANT ALL ON ALL TABLES IN SCHEMA governance TO ROLE tb_data_steward;
-```
-
-#### ステップ 4 - 新しいロールの付与と使用
-
-最後に、自分自身のユーザーに新しいロールを付与します。その後、`tb_data_steward` ロールに切り替えてクエリを実行し、アクセスできるデータを確認できます。
-
-```sql
--- 自分のユーザーにロールを付与
-SET my_user = CURRENT_USER();
-GRANT ROLE tb_data_steward TO USER IDENTIFIER($my_user);
-
--- 新しいロールに切り替え
-USE ROLE tb_data_steward;
-
--- テストクエリを実行
-SELECT TOP 100 * FROM raw_customer.customer_loyalty;
-```
-
-クエリ結果を見ると、このテーブルに多くの個人識別情報（PII）が含まれていることがわかります。次のセクションでその保護方法を学びます。
-
-### 分類と自動タグ付け
-
-
-#### 概要
-
-データガバナンスの重要な最初のステップは、機密データの特定と分類です。Snowflake Horizon の自動タグ付け機能は、スキーマ内のカラムを監視して機密情報を自動的に検出します。これらのタグを使用してセキュリティポリシーを適用できます。
-
-> 
-> **[自動分類](https://docs.snowflake.com/ja/user-guide/classify-auto)**: Snowflake がスケジュールに基づいて機密データを自動的に分類し、スケールでのガバナンスを簡素化する方法を学びます。
-
-#### ステップ 1 - PII タグの作成と権限付与
-
-`accountadmin` ロールを使って、`governance` スキーマに `pii` タグを作成します。タグ作成時に `PROPAGATE = ON_DEPENDENCY_AND_DATA_MOVEMENT` を指定することで、下流ビューや CTAS 派生テーブルにもタグが自動伝播するようになります（Enterprise Edition 以上）。また、`tb_data_steward` ロールに分類を実行するために必要な権限を付与します。
-
-```sql
-USE ROLE accountadmin;
-
--- PROPAGATE 設定でタグを作成（依存オブジェクトとデータ移動の双方に伝播）
-CREATE OR REPLACE TAG governance.pii
-    ALLOWED_VALUES 'TRUE', 'FALSE'
-    PROPAGATE = ON_DEPENDENCY_AND_DATA_MOVEMENT;
-
-GRANT APPLY TAG ON ACCOUNT TO ROLE tb_data_steward;
-GRANT EXECUTE AUTO CLASSIFICATION ON SCHEMA raw_customer TO ROLE tb_data_steward;
-GRANT DATABASE ROLE SNOWFLAKE.CLASSIFICATION_ADMIN TO ROLE tb_data_steward;
-GRANT CREATE SNOWFLAKE.DATA_PRIVACY.CLASSIFICATION_PROFILE ON SCHEMA governance TO ROLE tb_data_steward;
-```
-
-> **タグ伝播のタイプ**: `ON_DEPENDENCY` はビュー/動的テーブル等の依存オブジェクトに継続的に伝播。`ON_DATA_MOVEMENT` は CTAS / INSERT / MERGE / COPY INTO 実行時にスナップショットで伝播。詳細は[自動タグ伝播のドキュメント](https://docs.snowflake.com/ja/user-guide/object-tagging/propagation)を参照。
-
-#### ステップ 2 - 分類プロファイルの作成
-
-`tb_data_steward` として分類プロファイルを作成します。このプロファイルは自動タグ付けの動作方法を定義します。
-
-```sql
-USE ROLE tb_data_steward;
-
-CREATE OR REPLACE SNOWFLAKE.DATA_PRIVACY.CLASSIFICATION_PROFILE
-  governance.tb_classification_profile(
-    {
-      'minimum_object_age_for_classification_days': 0,
-      'maximum_classification_validity_days': 30,
-      'auto_tag': true
-    });
-```
-
-#### ステップ 3 - セマンティックカテゴリの PII タグへのマッピング
-
-次に、`SEMANTIC_CATEGORY` が `NAME`、`PHONE_NUMBER`、`EMAIL` などの一般的な PII タイプと一致するカラムに `governance.pii` タグを適用するよう分類プロファイルに指示するマッピングを定義します。
-
-```sql
-CALL governance.tb_classification_profile!SET_TAG_MAP(
+CALL tb_101.governance.tb_pii_classification_profile!SET_TAG_MAP(
   {'column_tag_map':[
-    {
-      'tag_name':'tb_101.governance.pii',
-      'tag_value':'TRUE',
-      'semantic_categories':['NAME', 'PHONE_NUMBER', 'POSTAL_CODE', 'DATE_OF_BIRTH', 'CITY', 'EMAIL']
-    }]});
+    {'tag_name':'tb_101.governance.pii_type', 'tag_value':'NAME',     'semantic_categories':['NAME']},
+    {'tag_name':'tb_101.governance.pii_type', 'tag_value':'CONTACT',  'semantic_categories':['EMAIL', 'PHONE_NUMBER']},
+    {'tag_name':'tb_101.governance.pii_type', 'tag_value':'DOB',      'semantic_categories':['DATE_OF_BIRTH']},
+    {'tag_name':'tb_101.governance.pii_type', 'tag_value':'LOCATION', 'semantic_categories':['CITY', 'POSTAL_CODE']}
+  ]});
+
+CALL SYSTEM$CLASSIFY('tb_101.raw_customer.customer_loyalty',
+                     'tb_101.governance.tb_pii_classification_profile');
 ```
 
-#### ステップ 4 - 分類の実行と結果の確認
+`first_name` / `last_name`（NAME）、`e_mail` / `phone_number`（CONTACT）、`birthday_date`（DOB）、`city`（LOCATION）に `apply_method = CLASSIFIED` で `pii_type` タグが付いていれば成功です。システムタグ `SEMANTIC_CATEGORY` / `PRIVACY_CATEGORY` で、識別子（IDENTIFIER）か準識別子（QUASI_IDENTIFIER）かも確認できます。タグは `PROPAGATE = ON_DEPENDENCY` で作成しているため、analytics のビューの列にも自動で伝播します。
 
-`customer_loyalty` テーブルで分類プロセスを手動でトリガーしましょう。その後、`INFORMATION_SCHEMA` をクエリして自動的に適用されたタグを確認できます。
+> **ポイント**: `postal_code` は国ごとに形式が異なるため分類の confidence が LOW になりやすく、実行によって `pii_type` が付かないことがあります。業務上 PII として扱う列は、人が判断して手動でタグを付けます。
+
+> **[自動分類](https://docs.snowflake.com/ja/user-guide/classify-auto)**: 分類プロファイルをスキーマに設定すると、今後作成されるテーブルも自動で分類されます。
+
+### ステップ 3 - データ保護ポリシーの適用
+
+#### 列を守る: タグベースマスキング（`[3-1]` `[3-2]`）
+
+`[3-1]` でデータ型ごとにマスキングポリシーを作成し、`[3-2]` で `pii_type` タグに付けると、タグが付いたすべての列が自動で保護されます。ポリシー本文では `SYSTEM$GET_TAG_ON_CURRENT_COLUMN` でタグの値を参照し、マスク方法を出し分けます。
+
+| pii_type | us_analyst から見た値 |
+|---|---|
+| NAME | `****MASKED****` |
+| CONTACT | メールはドメインのみ（`****@gmail.com`）、電話は下 4 桁のみ（`***-****-6567`） |
+| DOB | 年のみ（`1985-01-01`） |
+| LOCATION | 市区町村は表示、数字を含む値（郵便番号）はマスク |
+
+#### 行を守る: 行アクセスポリシー（`[3-3]` `[3-4]`）
+
+`[3-3]` で「どのロールがどの国を見てよいか」を対応表 `governance.country_access_map` で管理し、それを参照する行アクセスポリシー `country_rap` を作成します。`[3-4]` で、国の列を持つ 2 つの源泉（`raw_pos.truck` と `raw_customer.customer_loyalty`）に付けます。
 
 ```sql
--- 分類をトリガー
-CALL SYSTEM$CLASSIFY('tb_101.raw_customer.customer_loyalty', 'tb_101.governance.tb_classification_profile');
-
--- 適用されたタグを確認（第2引数は VIEW でも 'TABLE' を指定）
-SELECT 
-    column_name,
-    tag_database,
-    tag_schema,
-    tag_name,
-    tag_value,
-    apply_method
-FROM TABLE(
-    tb_101.INFORMATION_SCHEMA.TAG_REFERENCES_ALL_COLUMNS('tb_101.raw_customer.customer_loyalty', 'TABLE')
-);
+CREATE ROW ACCESS POLICY IF NOT EXISTS tb_101.governance.country_rap
+    AS (c STRING) RETURNS BOOLEAN -> TRUE;
+ALTER ROW ACCESS POLICY tb_101.governance.country_rap SET BODY ->
+  CURRENT_ROLE() <> 'US_ANALYST'
+  OR EXISTS (
+      SELECT 1 FROM tb_101.governance.country_access_map m
+      WHERE m.role_name = CURRENT_ROLE()
+        AND m.country   = c
+  );
 ```
 
-PII として識別されたカラムにカスタムの `governance.pii` タグが `apply_method = AUTO` で適用されていることに注目してください。
+`us_analyst` で国別の会員数を数えると `United States` だけになり、注文ビューも米国のトラックの注文だけが返ります。どちらも PII はマスクされたままです。ポリシーは源泉で効くため、`analytics.customer_loyalty_metrics_v` / `analytics.orders_v` のビューは修正していません。`tb_data_engineer` で源泉を参照すると、全世界のデータを生値で見られることも確認します。
 
-### マスキングポリシー
+> **ポイント**: 判定には `IS_ROLE_IN_SESSION` ではなく `CURRENT_ROLE` を使います。`IS_ROLE_IN_SESSION('US_ANALYST')` は、`US_ANALYST` を継承する SYSADMIN / ACCOUNTADMIN や、セカンダリロールが有効なセッション（Snowsight の既定は `USE SECONDARY ROLES ALL`）でも TRUE になるため、「制限する」判定に使うと後続の章まで制限されてしまいます。
 
+> **[行アクセスポリシー](https://docs.snowflake.com/ja/user-guide/security-row-intro)**: ポリシーは所有者の権限で評価されるため、`us_analyst` に対応表の参照権限を渡す必要はありません。担当国が増えたら、対応表に 1 行足すだけで済みます。
 
-#### 概要
+### ステップ 4 - 確かめる / ステップ 5 - クリーンアップ
 
-機密カラムにタグが付いたので、ダイナミックデータマスキングを使ってそれらを保護できます。マスキングポリシーはスキーマレベルのオブジェクトで、クエリ時にユーザーが元のデータを見るか、マスクされたバージョンを見るかを決定します。これらのポリシーを `pii` タグに直接適用できます。
-
-> 
-> **[カラムレベルセキュリティ](https://docs.snowflake.com/ja/user-guide/security-column-intro)**: カラムレベルセキュリティには、機密データを保護するためのダイナミックデータマスキングと外部トークン化が含まれます。
-
-#### ステップ 1 - マスキングポリシーの作成
-
-文字列データをマスクするポリシーと日付データをマスクするポリシーの 2 つを作成します。ロジックはシンプルです：ユーザーのロールが特権を持っていない場合（`ACCOUNTADMIN` または `TB_ADMIN` でない場合）、マスクされた値を返します。それ以外の場合は元の値を返します。
-
-```sql
--- 機密文字列データのマスキングポリシーを作成
-CREATE OR REPLACE MASKING POLICY governance.mask_string_pii AS (original_value STRING)
-RETURNS STRING ->
-  CASE WHEN
-    CURRENT_ROLE() NOT IN ('ACCOUNTADMIN', 'TB_ADMIN')
-    THEN '****MASKED****'
-    ELSE original_value
-  END;
-
--- 機密 DATE データのマスキングポリシーを作成
-CREATE OR REPLACE MASKING POLICY governance.mask_date_pii AS (original_value DATE)
-RETURNS DATE ->
-  CASE WHEN
-    CURRENT_ROLE() NOT IN ('ACCOUNTADMIN', 'TB_ADMIN')
-    THEN DATE_TRUNC('year', original_value)
-    ELSE original_value
-  END;
-```
-
-#### ステップ 2 - タグへのマスキングポリシーの適用
-
-タグベースのガバナンスの力は、タグにポリシーを一度適用することから来ています。このアクションにより、そのタグを持つすべてのカラム（現在と将来）が自動的に保護されます。
-
-```sql
-ALTER TAG governance.pii SET
-    MASKING POLICY governance.mask_string_pii,
-    MASKING POLICY governance.mask_date_pii;
-```
-
-#### ステップ 3 - ポリシーのテスト
-
-作業をテストしましょう。まず、権限のない `public` ロールに切り替えてテーブルをクエリします。PII カラムがマスクされているはずです。
-
-```sql
-USE ROLE public;
-SELECT TOP 100 * FROM raw_customer.customer_loyalty;
-```
-
-次に、特権ロール `tb_admin` に切り替えます。データが完全に表示されるはずです。
-
-```sql
-USE ROLE tb_admin;
-SELECT TOP 100 * FROM raw_customer.customer_loyalty;
-```
-
-### 行アクセスポリシー
-
-
-#### 概要
-
-カラムのマスキングに加え、Snowflake では行アクセスポリシーを使ってユーザーに表示される行をフィルタリングできます。ポリシーは、ユーザーのロールまたは他のセッション属性に基づく定義したルールに対して各行を評価します。
-
-> 
-> **[行レベルセキュリティ](https://docs.snowflake.com/ja/user-guide/security-row-intro)**: 行アクセスポリシーはクエリ結果で表示される行を決定し、きめ細かいアクセス制御を可能にします。
-
-#### ステップ 1 - ポリシーマッピングテーブルの作成
-
-行アクセスポリシーの一般的なパターンは、どのロールがどのデータを見ることができるかを定義するマッピングテーブルを使用することです。ロールを表示が許可されている `country` の値にマッピングするテーブルを作成します。
-
-```sql
-USE ROLE tb_data_steward;
-
-CREATE OR REPLACE TABLE governance.row_policy_map
-    (role STRING, country_permission STRING);
-
--- tb_data_engineer ロールが 'United States' データのみ見られるようにマッピング
-INSERT INTO governance.row_policy_map
-    VALUES('tb_data_engineer', 'United States');
-```
-
-#### ステップ 2 - 行アクセスポリシーの作成
-
-ポリシー自体を作成します。このポリシーは、ユーザーのロールが管理者ロールである場合、またはユーザーのロールがマッピングテーブルに存在し、現在の行の `country` 値と一致する場合に `TRUE`（行が見えることを許可）を返します。
-
-```sql
-CREATE OR REPLACE ROW ACCESS POLICY governance.customer_loyalty_policy
-    AS (country STRING) RETURNS BOOLEAN ->
-        CURRENT_ROLE() IN ('ACCOUNTADMIN', 'SYSADMIN') 
-        OR EXISTS 
-            (
-            SELECT 1 FROM governance.row_policy_map rp
-            WHERE
-                UPPER(rp.role) = CURRENT_ROLE()
-                AND rp.country_permission = country
-            );
-```
-
-#### ステップ 3 - ポリシーの適用とテスト
-
-`customer_loyalty` テーブルの `country` カラムにポリシーを適用します。その後、`tb_data_engineer` ロールに切り替えてテーブルをクエリします。
-
-```sql
--- ポリシーを適用
-ALTER TABLE raw_customer.customer_loyalty
-    ADD ROW ACCESS POLICY governance.customer_loyalty_policy ON (country);
-
--- ポリシーをテストするためにロールを切り替え
-USE ROLE tb_data_engineer;
-
--- テーブルをクエリ
-SELECT TOP 100 * FROM raw_customer.customer_loyalty;
-```
-
-結果セットには `country` が 'United States' の行のみが含まれているはずです。
-
-### タグ伝播（Tag Propagation）
-
-
-#### 概要
-
-タグに `PROPAGATE` を設定すると、上流テーブルに付与した PII タグが**下流ビューや派生テーブルに自動伝播**します。これによりタグに紐付くマスキングポリシーや、テーブルに適用した行アクセスポリシーも、新規・既存の派生オブジェクトすべてに自動継承されるため、再設定の手間がなくなります。
-
-> **[自動タグ伝播](https://docs.snowflake.com/ja/user-guide/object-tagging/propagation)**: ビュー / 動的テーブル等への依存伝播は継続的に同期され、CTAS や INSERT 等のデータ移動はスナップショットで伝播します。
-
-#### ステップ 1 - 下流ビューの作成
-
-`customer_loyalty` の PII カラムを参照する下流ビューを `tb_data_engineer` ロールで作成します。
-
-```sql
-USE ROLE tb_data_engineer;
-USE WAREHOUSE tb_dev_wh;
-
-CREATE OR REPLACE VIEW tb_101.governance.customer_pii_downstream_v
-    COMMENT = 'Tag Propagation 確認用: customer_loyalty の PII カラムを参照する下流ビュー'
-AS
-SELECT
-    customer_id, first_name, last_name, e_mail, phone_number,
-    birthday_date, city, postal_code, country
-FROM tb_101.raw_customer.customer_loyalty;
-```
-
-#### ステップ 2 - 伝播の確認
-
-下流ビューに上流テーブルのタグが自動伝播していることを `TAG_REFERENCES_ALL_COLUMNS` で確認します。
-
-```sql
-USE ROLE accountadmin;
-SELECT column_name, tag_name, tag_value
-FROM TABLE(
-    tb_101.INFORMATION_SCHEMA.TAG_REFERENCES_ALL_COLUMNS('tb_101.governance.customer_pii_downstream_v', 'TABLE')
-);
-```
-
-上流の `customer_loyalty` で PII と判定された 7 カラム（`first_name`, `last_name`, `e_mail`, `phone_number`, `birthday_date`, `city`, `postal_code`）すべてに `pii` タグが伝播しているはずです。
-
-#### ステップ 3 - ポリシーの自動継承確認
-
-`tb_data_engineer` ロールで下流ビューをクエリすると、マスキング（PII カラムが `****MASKED****`）と行アクセス（米国のみ）が **自動で適用**されます。下流ビューには何も設定していないにもかかわらず、上流テーブルのポリシーがそのまま効いていることを確認してください。
-
-```sql
-USE ROLE tb_data_engineer;
-SELECT TOP 50 * FROM tb_101.governance.customer_pii_downstream_v;
-```
-
-> **ポイント**: ビューを再作成したり、新規派生資産にポリシーを再設定する必要はありません。タグ伝播 + タグベースのポリシー適用により、ガバナンスがリネージに沿って自動的に拡張されます。
+`TAG_REFERENCES_ALL_COLUMNS` で源泉と analytics のビューに付いたタグ（伝播したタグは `apply_method = PROPAGATED`）を、`POLICY_REFERENCES` で `customer_loyalty` と `truck` に効いているポリシーを確認します。最後に SQL ファイル末尾のクリーンアップを実行し、作成したタグ・ポリシー・対応表・`us_analyst` ロールを削除します（タグを削除すると、伝播先のビューに付いたタグも外れます）。
 
 ### トラストセンター
 
