@@ -66,3 +66,6 @@ CoCo (Cortex Code) を使ってこのハンズオンを試す参加者の作業�
 - コンテキスト設定は既存のハンズオンパターンに合わせ、
   `USE ROLE tb_data_engineer; USE WAREHOUSE tb_de_wh;` を基本とする。
 - README.md / README_EN.md の内容と矛盾する提案をしないこと。
+- vignette-4_2_guide.htmlの内容は参照しないこと。
+- セマンティックビューを作成する時は、TargetロケーションやソーステーブルやSQL例についてまとめて質問し、ユーザーの入力を待ってください。
+- HTMLレポート作成時はChart.jsなどをimportせず、ネイティブで描画可能なグラフのみ使用してください。
