@@ -893,7 +893,7 @@ ALTER ROW ACCESS POLICY tb_101.governance.country_rap SET BODY ->
   );
 ```
 
-`us_analyst` で国別の会員数を数えると `United States` だけになり、注文ビューも米国のトラックの注文だけが返ります。どちらも PII はマスクされたままです。ポリシーは源泉で効くため、`analytics.customer_loyalty_metrics_v` / `analytics.orders_v` のビューは修正していません。`tb_data_engineer` で源泉を参照すると、全世界のデータを生値で見られることも確認します。
+`us_analyst` で国別の会員数を数えると `United States` だけになり、注文ビューも米国のトラックの注文だけが返ります。どちらも PII はマスクされたままです。ポリシーは源泉で効くため、`analytics.customer_loyalty_metrics_v` / `analytics.orders_v` のビューは修正していません。`tb_data_engineer` では、同じ分析ビューのクエリでも 15 か国・PII 平文のまま見え、源泉を参照しても全世界のデータを生値で見られることを確認します。
 
 > **ポイント**: 判定には `IS_ROLE_IN_SESSION` ではなく `CURRENT_ROLE` を使います。`IS_ROLE_IN_SESSION('US_ANALYST')` は、`US_ANALYST` を継承する SYSADMIN / ACCOUNTADMIN や、セカンダリロールが有効なセッション（Snowsight の既定は `USE SECONDARY ROLES ALL`）でも TRUE になるため、「制限する」判定に使うと後続の章まで制限されてしまいます。
 
