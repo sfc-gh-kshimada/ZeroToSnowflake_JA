@@ -199,21 +199,6 @@ FROM TABLE(tb_101.INFORMATION_SCHEMA.TAG_REFERENCES_ALL_COLUMNS(
 WHERE tag_name = 'PII_TYPE'
 ORDER BY column_name;
 
--- 問いかけ: 分類の確からしさ (confidence) が低い列はあるか？
---   postal_code（郵便番号）は国ごとに形式が異なるため confidence = LOW になりやすく、
---   実行のたびに pii_type が付いたり付かなかったりする（上の SYSTEM$CLASSIFY の結果で confidence を確認）。
---   業務上 PII として扱うべき列は、人が判断して手動でタグを付ける（apply_method = MANUAL）。
---   ※ 手動で付けた後に SYSTEM$CLASSIFY を再実行すると MANUALLY_APPLIED_VALUE_PRESENT エラーになるため、
---     試す場合はクリーンアップ後に再実行すること。
--- ALTER TABLE tb_101.raw_customer.customer_loyalty
---     MODIFY COLUMN postal_code SET TAG tb_101.governance.pii_type = 'LOCATION';
-
--- 発展の問いかけ: gender / marital_status / country（準識別子）はタグを付けずに残している。
---   分析に使うのか、隠すのかは業務判断。
-
--- 発展: スキーマに分類プロファイルを設定すると、今後作るテーブルも自動で分類される
--- ALTER SCHEMA tb_101.raw_customer SET CLASSIFICATION_PROFILE = 'tb_101.governance.tb_pii_classification_profile';
-
 
 /*==================================================================================================
  STEP 3. データ保護ポリシーの適用                                           （スライド P113–P116）

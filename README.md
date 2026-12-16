@@ -861,7 +861,6 @@ CALL SYSTEM$CLASSIFY('tb_101.raw_customer.customer_loyalty',
 
 `first_name` / `last_name`（NAME）、`e_mail` / `phone_number`（CONTACT）、`birthday_date`（DOB）、`city`（LOCATION）に `apply_method = CLASSIFIED` で `pii_type` タグが付いていれば成功です。システムタグ `SEMANTIC_CATEGORY` / `PRIVACY_CATEGORY` で、識別子（IDENTIFIER）か準識別子（QUASI_IDENTIFIER）かも確認できます。タグは `PROPAGATE = ON_DEPENDENCY` で作成しているため、analytics のビューの列にも自動で伝播します。
 
-> **ポイント**: `postal_code` は国ごとに形式が異なるため分類の confidence が LOW になりやすく、実行によって `pii_type` が付かないことがあります。業務上 PII として扱う列は、人が判断して手動でタグを付けます。
 
 > **[自動分類](https://docs.snowflake.com/ja/user-guide/classify-auto)**: 分類プロファイルをスキーマに設定すると、今後作成されるテーブルも自動で分類されます。
 
