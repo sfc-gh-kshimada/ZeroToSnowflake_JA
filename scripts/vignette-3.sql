@@ -264,6 +264,12 @@ USE WAREHOUSE tb_analyst_wh;
 SELECT TOP 10 customer_id, first_name, last_name, e_mail, phone_number, city, country, total_sales
 FROM tb_101.analytics.customer_loyalty_metrics_v;
 
+-- （途中確認）tb_data_engineer → 同じクエリを実行しても、これまでどおり PII は平文のまま見える
+USE ROLE tb_data_engineer;
+USE WAREHOUSE tb_de_wh;
+SELECT TOP 10 customer_id, first_name, last_name, e_mail, phone_number, city, country, total_sales
+FROM tb_101.analytics.customer_loyalty_metrics_v;
+
 -- -------------------------------------------------------------------------------------------------
 -- [3-3] 行アクセスポリシーを作成（行）
 --       対応表 country_access_map（ロール → 見てよい国）に US_ANALYST → United States を登録し、
@@ -348,9 +354,27 @@ SELECT TOP 10 order_id, order_ts, truck_brand_name, primary_city, country, first
 FROM tb_101.analytics.orders_v
 WHERE customer_id IS NOT NULL;
 
--- データエンジニア → これまでどおり全世界のデータを生値で参照できる（ETL・品質確認の業務に必要）
+-- データエンジニア → us_analyst と同じクエリを実行しても、これまでどおり全世界のデータを生値で参照できる
+--   （ETL・品質確認の業務に必要。ポリシーが制限するのは US_ANALYST のときだけ）
 USE ROLE tb_data_engineer;
 USE WAREHOUSE tb_de_wh;
+
+-- 国別の会員数 → 15 か国すべて
+SELECT country, COUNT(*) AS members
+FROM tb_101.analytics.customer_loyalty_metrics_v
+GROUP BY country
+ORDER BY members DESC;
+
+-- 氏名・メール・電話番号 → 平文
+SELECT TOP 10 customer_id, first_name, last_name, e_mail, phone_number, city, country, total_sales
+FROM tb_101.analytics.customer_loyalty_metrics_v;
+
+-- 注文ビュー → 世界中のトラックの注文、PII は平文
+SELECT TOP 10 order_id, order_ts, truck_brand_name, primary_city, country, first_name, last_name, e_mail, order_total
+FROM tb_101.analytics.orders_v
+WHERE customer_id IS NOT NULL;
+
+-- 源泉テーブルを直接参照しても、同じく全世界・平文
 SELECT country, COUNT(*) AS members
 FROM tb_101.raw_customer.customer_loyalty
 GROUP BY country
